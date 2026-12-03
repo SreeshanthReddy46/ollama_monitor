@@ -1,10 +1,12 @@
 from __future__ import annotations
+
 import argparse
 import csv
 import threading
 import time
 from collections import deque
 from typing import Any
+
 import requests
 from rich import box
 from rich.console import Console, Group, RenderableType
@@ -15,9 +17,13 @@ from rich.panel import Panel
 from rich.rule import Rule
 from rich.text import Text
 
-
 from ollama_monitor import __version__
-from ollama_monitor.client import (DEFAULT_HOST,get_model_runtime_info,list_local_models,stream_chat,)
+from ollama_monitor.client import (
+    DEFAULT_HOST,
+    get_model_runtime_info,
+    list_local_models,
+    stream_chat,
+)
 from ollama_monitor.stats import get_stats, make_sparkline
 
 console = Console()
@@ -86,7 +92,9 @@ def resolve_target_model(requested_model: str | None, host: str) -> str | None:
 
     if not local_models:
         console.print("\n[bold yellow]No downloaded models found on this device.[/bold yellow]")
-        console.print("[dim]Pull any model first (for example: [bold]ollama pull llama3.2:3b[/bold]).[/dim]\n")
+        console.print(
+            "[dim]Pull any model first (for example: [bold]ollama pull llama3.2:3b[/bold]).[/dim]\n"
+        )
         return None
 
     if requested_model:
@@ -340,6 +348,46 @@ def _render_static_frame(
     )
 
 
+def _stream_worker(
+    model: str,
+    prompt_messages: list[dict[str, str]],
+    assistant_msg: dict[str, str],
+    metrics: dict[str, Any],
+    host: str,
+    done_event: threading.Event,
+) -> None:
+    """Stream tokens in a background thread and signal completion via done_event."""
+    for token in stream_chat(model, prompt_messages, metrics, host=host):
+        assistant_msg["content"] += token
+    done_event.set()
+
+
+def _sample_hardware(
+    model: str,
+    host: str,
+    stop_event: threading.Event,
+    hw_stats: dict[str, Any],
+) -> None:
+    """Sample peak GPU/VRAM usage and offload split while a benchmark prompt runs."""
+    while not stop_event.is_set():
+        st = get_stats()
+        if st["gpu_pct"] is not None and st["gpu_pct"] > hw_stats["peak_gpu"]:
+            hw_stats["peak_gpu"] = st["gpu_pct"]
+        if st["vram_used_gb"] is not None and st["vram_used_gb"] > hw_stats["peak_vram"]:
+            hw_stats["peak_vram"] = st["vram_used_gb"]
+
+        current_split, ollama_vram = get_model_runtime_info(model, host)
+        if current_split not in {"Idle / Unloaded", "Unavailable", "Unknown"}:
+            hw_stats["split_label"] = current_split
+        if (
+            st["vram_used_gb"] is None
+            and ollama_vram is not None
+            and ollama_vram > hw_stats["peak_vram"]
+        ):
+            hw_stats["peak_vram"] = ollama_vram
+        time.sleep(0.2)
+
+
 def run_chat(initial_model: str | None, host: str) -> None:
     """Interactive multi-turn chat loop with a 4 Hz live telemetry sidebar."""
     model = resolve_target_model(initial_model, host)
@@ -358,7 +406,15 @@ def run_chat(initial_model: str | None, host: str) -> None:
     split_label, model_vram_gb = get_model_runtime_info(model, host)
 
     _render_static_frame(
-        model, host, messages, current_stats, metrics, split_label, model_vram_gb, cpu_hist, gpu_hist
+        model,
+        host,
+        messages,
+        current_stats,
+        metrics,
+        split_label,
+        model_vram_gb,
+        cpu_hist,
+        gpu_hist,
     )
 
     while True:
@@ -391,7 +447,15 @@ def run_chat(initial_model: str | None, host: str) -> None:
             metrics = {"ttft": None, "tok_s": 0.0, "tokens": 0, "error": None}
             current_stats = get_stats()
             _render_static_frame(
-                model, host, messages, current_stats, metrics, split_label, model_vram_gb, cpu_hist, gpu_hist
+                model,
+                host,
+                messages,
+                current_stats,
+                metrics,
+                split_label,
+                model_vram_gb,
+                cpu_hist,
+                gpu_hist,
             )
             continue
 
@@ -423,7 +487,15 @@ def run_chat(initial_model: str | None, host: str) -> None:
             split_label, model_vram_gb = get_model_runtime_info(model, host)
             current_stats = get_stats()
             _render_static_frame(
-                model, host, messages, current_stats, metrics, split_label, model_vram_gb, cpu_hist, gpu_hist
+                model,
+                host,
+                messages,
+                current_stats,
+                metrics,
+                split_label,
+                model_vram_gb,
+                cpu_hist,
+                gpu_hist,
             )
             continue
 
@@ -431,19 +503,25 @@ def run_chat(initial_model: str | None, host: str) -> None:
         messages.append({"role": "assistant", "content": ""})
 
         done_event = threading.Event()
-
-        def stream_worker() -> None:
-            for token in stream_chat(model, messages[:-1], metrics, host=host):
-                messages[-1]["content"] += token
-            done_event.set()
-
-        worker_thread = threading.Thread(target=stream_worker, daemon=True)
+        worker_thread = threading.Thread(
+            target=_stream_worker,
+            args=(model, messages[:-1], messages[-1], metrics, host, done_event),
+            daemon=True,
+        )
         worker_thread.start()
 
         tick = 0
         with Live(
             build_layout(
-                model, host, messages, current_stats, metrics, split_label, model_vram_gb, cpu_hist, gpu_hist
+                model,
+                host,
+                messages,
+                current_stats,
+                metrics,
+                split_label,
+                model_vram_gb,
+                cpu_hist,
+                gpu_hist,
             ),
             console=console,
             refresh_per_second=4,
@@ -491,7 +569,15 @@ def run_chat(initial_model: str | None, host: str) -> None:
             )
 
         _render_static_frame(
-            model, host, messages, current_stats, metrics, split_label, model_vram_gb, cpu_hist, gpu_hist
+            model,
+            host,
+            messages,
+            current_stats,
+            metrics,
+            split_label,
+            model_vram_gb,
+            cpu_hist,
+            gpu_hist,
         )
 
 
@@ -507,7 +593,9 @@ def run_benchmark(models: list[str] | None, host: str, csv_path: str = "benchmar
 
         if not local:
             console.print("\n[bold yellow]No downloaded models found on this device.[/bold yellow]")
-            console.print("[dim]Pull at least one model first (e.g., [bold]ollama pull llama3.2:3b[/bold]).[/dim]\n")
+            console.print(
+                "[dim]Pull at least one model first (e.g., [bold]ollama pull llama3.2:3b[/bold]).[/dim]\n"
+            )
             return
 
         target_models = [m["name"] for m in local]
@@ -521,28 +609,18 @@ def run_benchmark(models: list[str] | None, host: str, csv_path: str = "benchmar
 
         for idx, prompt in enumerate(BENCH_PROMPTS, start=1):
             metrics: dict[str, Any] = {}
-            peak_gpu = 0.0
-            peak_vram = 0.0
-            split_label = "Unknown"
+            hw_stats: dict[str, Any] = {
+                "peak_gpu": 0.0,
+                "peak_vram": 0.0,
+                "split_label": "Unknown",
+            }
             stop_sampler = threading.Event()
 
-            def sample_hardware() -> None:
-                nonlocal peak_gpu, peak_vram, split_label
-                while not stop_sampler.is_set():
-                    st = get_stats()
-                    if st["gpu_pct"] is not None and st["gpu_pct"] > peak_gpu:
-                        peak_gpu = st["gpu_pct"]
-                    if st["vram_used_gb"] is not None and st["vram_used_gb"] > peak_vram:
-                        peak_vram = st["vram_used_gb"]
-
-                    current_split, ollama_vram = get_model_runtime_info(model, host)
-                    if current_split not in {"Idle / Unloaded", "Unavailable", "Unknown"}:
-                        split_label = current_split
-                    if st["vram_used_gb"] is None and ollama_vram is not None and ollama_vram > peak_vram:
-                        peak_vram = ollama_vram
-                    time.sleep(0.2)
-
-            sampler = threading.Thread(target=sample_hardware, daemon=True)
+            sampler = threading.Thread(
+                target=_sample_hardware,
+                args=(model, host, stop_sampler, hw_stats),
+                daemon=True,
+            )
             sampler.start()
 
             with console.status(f"[dim]Running prompt {idx}/{len(BENCH_PROMPTS)}...[/dim]", spinner="dots"):
@@ -563,9 +641,9 @@ def run_benchmark(models: list[str] | None, host: str, csv_path: str = "benchmar
                 "prompt_num": idx,
                 "ttft_s": round(metrics.get("ttft") or 0.0, 3),
                 "tok_per_s": round(metrics.get("tok_s") or 0.0, 2),
-                "peak_gpu_pct": round(peak_gpu, 1),
-                "peak_vram_gb": round(peak_vram, 2),
-                "offload": split_label,
+                "peak_gpu_pct": round(hw_stats["peak_gpu"], 1),
+                "peak_vram_gb": round(hw_stats["peak_vram"], 2),
+                "offload": hw_stats["split_label"],
             }
             rows.append(row)
             model_rows.append(row)
@@ -589,7 +667,15 @@ def run_benchmark(models: list[str] | None, host: str, csv_path: str = "benchmar
             f"[bold]Offload:[/bold] {model_rows[-1]['offload']}\n"
         )
 
-    fieldnames = ["model", "prompt_num", "ttft_s", "tok_per_s", "peak_gpu_pct", "peak_vram_gb", "offload"]
+    fieldnames = [
+        "model",
+        "prompt_num",
+        "ttft_s",
+        "tok_per_s",
+        "peak_gpu_pct",
+        "peak_vram_gb",
+        "offload",
+    ]
     with open(csv_path, "w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=fieldnames)
         writer.writeheader()
@@ -612,7 +698,11 @@ def main() -> None:
         default=None,
         help="Specific models to benchmark (defaults to all downloaded models on this device)",
     )
-    parser.add_argument("--out", default="benchmark_results.csv", help="Output CSV path for benchmark mode")
+    parser.add_argument(
+        "--out",
+        default="benchmark_results.csv",
+        help="Output CSV path for benchmark mode",
+    )
 
     subparsers = parser.add_subparsers(dest="command")
 
@@ -625,7 +715,10 @@ def main() -> None:
     )
     run_parser.add_argument("--host", default=None, help="Ollama server URL")
 
-    bench_parser = subparsers.add_parser("bench", help="Benchmark downloaded models and save metrics to CSV")
+    bench_parser = subparsers.add_parser(
+        "bench",
+        help="Benchmark downloaded models and save metrics to CSV",
+    )
     bench_parser.add_argument(
         "--models",
         nargs="+",

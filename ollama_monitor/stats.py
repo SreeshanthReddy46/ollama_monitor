@@ -1,22 +1,24 @@
 from __future__ import annotations
+
 import atexit
 import platform
 import re
 import subprocess
 from collections import deque
-from importlib.resources import read_text
 from pathlib import Path
-from typing import Any, Tuple
+from typing import Any
+
 import psutil
-import sys
 
 psutil.cpu_percent(interval=None)
+
 SPARK_CHARS = "▁▂▃▄▅▆▇█"
 BYTES_PER_GB = 1024**3
 MB_PER_GB = 1024.0
 
+
 def make_sparkline(history: deque[float], width: int = 24) -> str:
-    """Render a fixed width Unicode sparkline from a deque of 0-100 percentages."""
+    """Render a fixed-width Unicode sparkline from a deque of 0-100 percentages."""
     samples = list(history)[-width:]
     bars: list[str] = []
     for val in samples:
@@ -24,13 +26,16 @@ def make_sparkline(history: deque[float], width: int = 24) -> str:
         idx = min(len(SPARK_CHARS) - 1, int((clamped / 100.0) * len(SPARK_CHARS)))
         bars.append(SPARK_CHARS[idx])
 
-    padding = "." * max(0, width - len(bars))
+    padding = "·" * max(0, width - len(bars))
     return padding + "".join(bars)
 
+
 class _NvidiaBackend:
-    """Nvidia CUDA telemetry via nvidia-ml-py (pynvml)."""
-    def __init__(self) ->None:
+    """NVIDIA CUDA telemetry via nvidia-ml-py (pynvml)."""
+
+    def __init__(self) -> None:
         import pynvml
+
         self._nvml = pynvml
         self._nvml.nvmlInit()
         atexit.register(self._shutdown)
@@ -55,17 +60,20 @@ class _NvidiaBackend:
             mem.total / BYTES_PER_GB,
         )
 
+
 class _AmdSmiBackend:
-    """AMD ROCm telemetry via official amdsmi python buildings."""
+    """AMD ROCm telemetry via official amdsmi Python bindings."""
+
     def __init__(self) -> None:
         import amdsmi
+
         self._smi = amdsmi
         self._smi.amdsmi_init()
         atexit.register(self._shutdown)
 
         handles = self._smi.amdsmi_get_processor_handles()
         if not handles:
-            raise RuntimeError("No AMD processor found!.")
+            raise RuntimeError("No AMD processors found")
 
         gpu_handles = []
         for h in handles:
@@ -99,32 +107,35 @@ class _AmdSmiBackend:
 
 class _AmdSysfsBackend:
     """AMD ROCm / AMDGPU telemetry via Linux kernel sysfs (zero extra dependencies)."""
+
     def __init__(self) -> None:
         if platform.system() != "Linux":
-            raise RuntimeError("sysfs backend is linux-only")
+            raise RuntimeError("sysfs backend is Linux-only")
+
         self._dev_dir: Path | None = None
         for card_dir in sorted(Path("/sys/class/drm").glob("card[0-9]*")):
             dev = card_dir / "device"
             vendor_file = dev / "vendor"
-            busy_life = dev / "gpu_busy_percent"
+            busy_file = dev / "gpu_busy_percent"
             vram_used_file = dev / "mem_info_vram_used"
             vram_total_file = dev / "mem_info_vram_total"
             if (
                 vendor_file.exists()
-                and vendor_file.read_text().strip().lower() == "0*1002"
-                and busy_life.exists()
+                and vendor_file.read_text().strip().lower() == "0x1002"
+                and busy_file.exists()
                 and vram_used_file.exists()
                 and vram_total_file.exists()
             ):
                 self._dev_dir = dev
                 break
 
-            if self._dev_dir is None:
-                raise RuntimeError("No AMDGPU sysfs metrics found")
-            name_file = self._dev_dir / "product_name"
-            self.gpu_name = name_file.read_text().strip() if name_file.exists() else "AMD Radeon / ROCm GPU"
-            self.backend = "rocm"
-            self.mem_label = "VRAM"
+        if self._dev_dir is None:
+            raise RuntimeError("No AMDGPU sysfs metrics found")
+
+        name_file = self._dev_dir / "product_name"
+        self.gpu_name = name_file.read_text().strip() if name_file.exists() else "AMD Radeon / ROCm GPU"
+        self.backend = "rocm"
+        self.mem_label = "VRAM"
 
     def poll(self) -> tuple[float, float, float]:
         assert self._dev_dir is not None
@@ -133,21 +144,24 @@ class _AmdSysfsBackend:
         vram_total = int((self._dev_dir / "mem_info_vram_total").read_text().strip()) / BYTES_PER_GB
         return gpu_pct, vram_used, vram_total
 
+
 class _AppleSiliconBackend:
     """Apple Silicon telemetry via rootless macOS IOKit IOAccelerator counters."""
+
     _UTIL_RE = re.compile(r'"(?:Device|Renderer) Utilization %"\s*=\s*(\d+)')
     _IN_USE_MEM_RE = re.compile(r'"In use system memory"\s*=\s*(\d+)')
     _ALLOC_MEM_RE = re.compile(r'"Alloc system memory"\s*=\s*(\d+)')
 
     def __init__(self) -> None:
         if platform.system() != "Darwin":
-            raise RuntimeError("Apple silicon backend is MAC-OS only.")
-        chip = "Apple silicon GPU"
+            raise RuntimeError("Apple Silicon backend is macOS-only")
+
+        chip = "Apple Silicon GPU"
         try:
             out = subprocess.check_output(
                 ["sysctl", "-n", "machdep.cpu.brand_string"],
                 text=True,
-                timeout=30,
+                timeout=0.5,
             ).strip()
             if out:
                 chip = f"{out} GPU"
@@ -167,19 +181,21 @@ class _AppleSiliconBackend:
         )
         util_match = self._UTIL_RE.search(output)
         if not util_match:
-            raise RuntimeError("IOAccelerator utility not found")
+            raise RuntimeError("IOAccelerator utilization counter unavailable")
 
         gpu_pct = float(util_match.group(1))
         in_use_match = self._IN_USE_MEM_RE.search(output)
         alloc_match = self._ALLOC_MEM_RE.search(output)
+
         gpu_mem_bytes = (
             int(in_use_match.group(1))
             if in_use_match
-            else (int(alloc_match.group(1) if alloc_match else 0))
+            else (int(alloc_match.group(1)) if alloc_match else 0)
         )
-
         total_unified_gb = psutil.virtual_memory().total / BYTES_PER_GB
         return gpu_pct, gpu_mem_bytes / BYTES_PER_GB, total_unified_gb
+
+
 def _init_gpu_backend() -> Any | None:
     """Probe available GPU telemetry backends in order: NVIDIA -> AMD -> Apple Silicon."""
     for backend_cls in (
@@ -194,12 +210,15 @@ def _init_gpu_backend() -> Any | None:
             continue
     return None
 
+
 _GPU_BACKEND = _init_gpu_backend()
+
 
 def get_stats() -> dict[str, Any]:
     """Collect current CPU, RAM, and GPU/VRAM (or Apple Unified Memory) telemetry."""
     cpu_pct = psutil.cpu_percent(interval=None)
     vm = psutil.virtual_memory()
+
     stats: dict[str, Any] = {
         "cpu_pct": float(cpu_pct),
         "ram_pct": float(vm.percent),
